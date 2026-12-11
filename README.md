@@ -87,6 +87,22 @@ bin/*.py            Private metadata/convert/Spotify helpers
 tests/              Regression tests (run: python3 -m unittest discover -s tests)
 ```
 
+## Dolby formats & legal notice
+
+The plugin does not implement any Dolby codec itself. AC-3 and E-AC-3 are
+produced by invoking FFmpeg's open-source `ac3` / `eac3` encoders, which must
+be present on your system.
+
+- **"Dolby", "Dolby Digital" and "Dolby Digital Plus" are trademarks of
+  Dolby Laboratories.** This plugin is not affiliated with, endorsed by, or
+  sponsored by Dolby Laboratories. The names are used only to identify the
+  audio formats.
+- **AC-3 (Dolby Digital)** core patents have largely expired, but **E-AC-3
+  (Dolby Digital Plus)** is a proprietary format whose patent status varies by
+  jurisdiction. Check applicable law in your country before using it.
+- **You are responsible for your own use.** The plugin only shells out to
+  ffmpeg and yt-dlp; it does not distribute any Dolby code or binaries.
+
 ## Tests
 
 ```bash
