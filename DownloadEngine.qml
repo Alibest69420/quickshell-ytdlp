@@ -1,0 +1,778 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "Formats.js" as Formats
+
+// The download queue. One yt-dlp process at a time; everything else waits in
+// `jobs`. Progress and the final file path come from yt-dlp's --print and
+// --progress-template output, so no scraping of human-readable log lines is
+// needed.
+//
+// Metadata embedding is a separate private post-processing step. yt-dlp writes
+// its info JSON and thumbnail into a 0700 tmpfs directory, then
+// bin/embed-metadata.py writes tags from there. The title never enters a child
+// process argument, and the temporary metadata is overwritten and removed.
+Item {
+  id: engine
+
+  visible: false
+  width: 0
+  height: 0
+
+  property var settings: ({})
+  property bool mutagenOk: false
+  property var jobs: []
+  property int activeJobId: -1
+  property int nextId: 1
+  property bool cancelRequested: false
+  property string stderrText: ""
+  property string lastStderr: ""
+  property var lastCommand: []
+  property int statJobId: -1
+  property int metadataJobId: -1
+  property int convertJobId: -1
+  property bool _dirty: false
+
+  readonly property string metadataHelper: {
+    var raw = String(Qt.resolvedUrl("bin/embed-metadata.py"))
+    if (raw.indexOf("file://") === 0) raw = raw.slice(7)
+    try { return decodeURIComponent(raw) } catch (error) { return raw }
+  }
+
+  readonly property string convertHelper: {
+    var raw = String(Qt.resolvedUrl("bin/convert-media.py"))
+    if (raw.indexOf("file://") === 0) raw = raw.slice(7)
+    try { return decodeURIComponent(raw) } catch (error) { return raw }
+  }
+
+  signal changed()
+  signal finished(var job)
+  signal started(var job)
+
+  readonly property var currentJob: jobById(activeJobId)
+  readonly property bool busy: activeJobId >= 0
+  readonly property real progress: currentJob ? Math.max(0, Math.min(100, Number(currentJob.progress) || 0)) : 0
+  readonly property int queuedCount: countStatus("queued")
+  readonly property int doneCount: countStatus("done")
+  readonly property int errorCount: countStatus("error")
+  readonly property int finishedCount: doneCount + errorCount + countStatus("cancelled")
+
+  readonly property var options: ({
+    playlists: setting("playlists", false),
+    cookies: String(setting("cookiesBrowser", "none")),
+    template: String(setting("filenameTemplate", "%(title)s.%(ext)s")),
+    embedMetadata: setting("embedMetadata", true),
+    embedThumbnail: setting("embedThumbnail", true)
+  })
+
+  function setting(name, fallback) {
+    var value = settings ? settings[name] : undefined
+    return value === undefined || value === null || value === "" ? fallback : value
+  }
+
+  function home() {
+    return Quickshell.env("HOME") || "/home/" + (Quickshell.env("USER") || "")
+  }
+
+  function expandPath(path) {
+    var value = String(path || "").trim()
+    if (value === "") return home() + "/Downloads"
+    if (value === "~") return home()
+    if (value.indexOf("~/") === 0) return home() + value.slice(1)
+    return value
+  }
+
+  function jobById(id) {
+    if (id === undefined || id === null || id < 0) return null
+    for (var i = 0; i < jobs.length; i++)
+      if (jobs[i].id === id) return jobs[i]
+    return null
+  }
+
+  function indexOf(id) {
+    for (var i = 0; i < jobs.length; i++)
+      if (jobs[i].id === id) return i
+    return -1
+  }
+
+  function countStatus(status) {
+    var total = 0
+    for (var i = 0; i < jobs.length; i++)
+      if (jobs[i].status === status) total++
+    return total
+  }
+
+  function notifyNow() {
+    _dirty = false
+    jobs = jobs.slice()
+    changed()
+  }
+
+  function notifySoon() {
+    if (_dirty) return
+    _dirty = true
+    notifyTimer.restart()
+  }
+
+  Timer {
+    id: notifyTimer
+    interval: 220
+    repeat: false
+    onTriggered: if (engine._dirty) engine.notifyNow()
+  }
+
+  function enqueue(urls, format, quality, directory) {
+    var list = urls || []
+    if (list.length === 0) return
+    if (!Formats.hasFormat(format)) format = "opus"
+    if (!Formats.hasQuality(format, quality)) quality = "best"
+    var embedMeta = Boolean(options.embedMetadata) && Formats.supportsTags(format)
+    var embedThumb = Boolean(options.embedThumbnail) && Formats.supportsThumbnail(format)
+    for (var i = 0; i < list.length; i++) {
+      var url = String(list[i] || "").trim()
+      if (url === "") continue
+      jobs.push({
+        id: nextId++,
+        url: url,
+        title: url,
+        format: format,
+        quality: quality,
+        dir: directory,
+        status: "queued",
+        progress: 0,
+        downloaded: 0,
+        total: 0,
+        speed: 0,
+        eta: -1,
+        filepath: "",
+        privateDir: "",
+        manifest: [],
+        files: [],
+        fileCount: 0,
+        _recordError: false,
+        _pendingFile: "",
+        _pendingInfo: "",
+        error: "",
+        playlists: Boolean(options.playlists),
+        cookies: String(options.cookies),
+        template: String(options.template),
+        embedMetadata: embedMeta,
+        embedThumbnail: embedThumb
+      })
+    }
+    notifyNow()
+    pump()
+  }
+
+  function pump() {
+    if (activeJobId >= 0) return
+    var next = null
+    for (var i = 0; i < jobs.length; i++) {
+      if (jobs[i].status === "queued") { next = jobs[i]; break }
+    }
+    if (!next) return
+
+    activeJobId = next.id
+    cancelRequested = false
+    stderrText = ""
+    next.status = "starting"
+    next.progress = 0
+    next.speed = 0
+    next.eta = -1
+    next.error = ""
+    notifyNow()
+    started(next)
+
+    if (next.embedMetadata && metadataHelper === "") {
+      finishJob(next, "error", "The private metadata helper is missing")
+      return
+    }
+
+    if (next.embedMetadata || next.embedThumbnail) {
+      var base = Quickshell.env("XDG_RUNTIME_DIR") || "/dev/shm"
+      privateDirProc.command = ["mktemp", "-d", base + "/ytdlp-private.XXXXXXXX"]
+      privateDirProc.running = true
+      return
+    }
+
+    startProc(next)
+  }
+
+  function startProc(job) {
+    var command = buildCommand(job)
+    lastCommand = command
+    proc.command = command
+    proc.running = true
+  }
+
+  function buildCommand(job) {
+    var args = [
+      "yt-dlp",
+      "--newline",
+      "--no-colors",
+      "--progress",
+      "--progress-delta", "1",
+      "--no-simulate",
+      "--print", "before_dl:OMARCHY_TITLE:%(title)j",
+      "--print", "after_move:OMARCHY_FILE:%(filepath)j",
+      "--progress-template",
+      "download:OMARCHY_DL:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s"
+    ]
+    if (job.embedMetadata)
+      args.push("--print", "after_move:OMARCHY_INFO:%(infojson_filename)j")
+
+    args.push(job.playlists ? "--yes-playlist" : "--no-playlist")
+    if (job.cookies && job.cookies !== "none") args.push("--cookies-from-browser", job.cookies)
+    args.push("-P", expandPath(job.dir))
+    args.push("-o", job.template || "%(title)s.%(ext)s")
+
+    if (job.embedMetadata) {
+      // The JSON and any thumbnail live only in the private tmpfs directory.
+      args.push("--write-info-json")
+      args.push("-P", "infojson:" + job.privateDir)
+    }
+    if (job.embedThumbnail) {
+      args.push("-P", "thumbnail:" + job.privateDir)
+      args.push("-o", "thumbnail:%(id)s.%(ext)s")
+    }
+
+    var format = job.format
+    if (Formats.isVideo(format)) {
+      var cap = job.quality === "best" ? "" : "[height<=" + String(job.quality) + "]"
+      var selector
+      if (format === "mp4") {
+        selector = "bv*" + cap + "[ext=mp4]+ba[ext=m4a]/b" + cap + "[ext=mp4]/bv*" + cap + "+ba/b" + cap
+        args.push("--merge-output-format", "mp4")
+        // --merge-output-format is ignored when no merge is required, so remux
+        // single-file sources into MP4 as well.
+        args.push("--remux-video", "mp4")
+      } else if (format === "webm") {
+        selector = "bv*" + cap + "[ext=webm]+ba[ext=webm]/b" + cap + "[ext=webm]/bv*" + cap + "+ba/b" + cap
+        // WebM only supports VP8/VP9/AV1 video with Vorbis/Opus audio, so a
+        // non-WebM source must be re-encoded rather than remuxed. yt-dlp skips
+        // this when the download is already WebM.
+        args.push("--recode-video", "webm")
+      } else {
+        selector = "bv*" + cap + "+ba/b" + cap
+        args.push("--merge-output-format", "mkv")
+        // --merge-output-format is ignored when no merge is required, so remux
+        // single-file sources (for example a pre-muxed MP4) into MKV as well.
+        args.push("--remux-video", "mkv")
+      }
+      args.push("-f", selector)
+    } else {
+      // AC-3, E-AC-3 and WavPack are not in yt-dlp's -x codec table, so they
+      // are extracted to a lossless WAV and converted by convert-media.py.
+      var extract = Formats.extractFormat(format)
+      args.push("-f", "bestaudio/best")
+      args.push("-x")
+      args.push("--audio-format", extract)
+      if (!Formats.isLosslessContainer(extract)) {
+        // 0 is the best VBR setting for MP3; explicit bitrates otherwise.
+        if (String(job.quality) === "best")
+          args.push("--audio-quality", extract === "opus" ? "192K" : "0")
+        else
+          args.push("--audio-quality", String(job.quality))
+      }
+      if (job.embedThumbnail) {
+        // Opus and FLAC cover art is written with mutagen; MP3/M4A/ALAC use
+        // ffmpeg. Formats without artwork support already have embedThumbnail
+        // cleared at enqueue.
+        var needsMutagen = format === "opus" || format === "flac"
+        if (!needsMutagen || engine.mutagenOk) {
+          args.push("--embed-thumbnail")
+          args.push("--convert-thumbnails", "jpg")
+        }
+      }
+    }
+
+    // Metadata is written after yt-dlp by embed-metadata.py, not by yt-dlp:
+    // yt-dlp would put the tag values into ffmpeg's command line.
+    args.push(job.url)
+    return args
+  }
+
+  function handleLine(line) {
+    var job = currentJob
+    if (!job) return
+    var text = String(line || "").trim()
+    if (text === "") return
+
+    if (text.indexOf("OMARCHY_TITLE:") === 0) {
+      var title = markerValue(text, "OMARCHY_TITLE:")
+      if (typeof title === "string" && title !== "" && title !== "NA") job.title = title
+      notifySoon()
+      return
+    }
+
+    if (text.indexOf("OMARCHY_FILE:") === 0) {
+      var filepath = markerValue(text, "OMARCHY_FILE:")
+      if (typeof filepath !== "string" || filepath === "" || filepath === "NA") {
+        job._recordError = true
+        notifySoon()
+        return
+      }
+      job.filepath = filepath
+      job.fileCount = Number(job.fileCount || 0) + 1
+      if (!job.files) job.files = []
+      job.files.push(job.filepath)
+      job._pendingFile = job.filepath
+      pairManifest(job)
+      job.progress = 100
+      job.status = "processing"
+      notifySoon()
+      return
+    }
+
+    if (text.indexOf("OMARCHY_INFO:") === 0) {
+      var info = markerValue(text, "OMARCHY_INFO:")
+      if (typeof info !== "string" || info === "" || info === "NA") {
+        job._recordError = true
+        notifySoon()
+        return
+      }
+      job._pendingInfo = info
+      pairManifest(job)
+      notifySoon()
+      return
+    }
+
+    if (text.indexOf("OMARCHY_DL:") === 0) {
+      var parts = text.slice("OMARCHY_DL:".length).split("|")
+      var downloaded = number(parts[0])
+      var total = number(parts[1])
+      if (!(total > 0)) total = number(parts[2])
+      var speed = number(parts[3])
+      var eta = number(parts[4])
+      var percent = parseFloat(String(parts[5] || "").replace("%", ""))
+
+      job.downloaded = downloaded > 0 ? downloaded : 0
+      job.total = total > 0 ? total : 0
+      job.speed = speed > 0 ? speed : 0
+      job.eta = eta >= 0 ? eta : -1
+      if (job.total > 0) job.progress = Math.min(100, (job.downloaded / job.total) * 100)
+      else if (isFinite(percent)) job.progress = Math.min(100, percent)
+      job.status = job.progress >= 99.9 ? "processing" : "downloading"
+      notifySoon()
+    }
+  }
+
+  function markerValue(text, prefix) {
+    var raw = String(text || "").slice(prefix.length).trim()
+    if (raw === "") return ""
+    try {
+      var parsed = JSON.parse(raw)
+      if (parsed === null || parsed === undefined) return ""
+      return typeof parsed === "string" ? parsed : String(parsed)
+    } catch (error) {
+      return null
+    }
+  }
+
+  function pairManifest(job) {
+    if (job._pendingFile === "" || job._pendingInfo === "") return
+    job.manifest.push({ file: job._pendingFile, info: job._pendingInfo })
+    job._pendingFile = ""
+    job._pendingInfo = ""
+    notifySoon()
+  }
+
+  function number(value) {
+    var n = parseFloat(String(value === undefined || value === null ? "" : value))
+    return isFinite(n) ? n : -1
+  }
+
+  function effectiveBitrate(job) {
+    if (job.format !== "ac3" && job.format !== "eac3") return ""
+    var digits = String(job.quality === "best" ? "640" : job.quality)
+      .replace(/[^0-9]/g, "")
+    return digits === "" ? "640" : digits
+  }
+
+  function startConversion(job) {
+    var records
+    if (job.manifest && job.manifest.length > 0) {
+      records = job.manifest
+    } else if (job.files && job.files.length > 0) {
+      records = job.files.map(function(file) { return { file: file, info: "" } })
+    } else {
+      finishJob(job, "error", "No files were produced to convert")
+      return
+    }
+    job.status = "processing"
+    notifyNow()
+    convertJobId = job.id
+    convertProc.payload = {
+      outdir: expandPath(job.dir),
+      records: records,
+      target: job.format,
+      bitrate: effectiveBitrate(job)
+    }
+    convertProc.command = ["python3", convertHelper]
+    convertProc.running = true
+  }
+
+  function startMetadata(job) {
+    job.status = "processing"
+    notifyNow()
+    metadataJobId = job.id
+    metadataProc.payload = {
+      private_dir: job.privateDir,
+      outdir: expandPath(job.dir),
+      records: job.manifest
+    }
+    metadataProc.command = ["python3", metadataHelper]
+    metadataProc.running = true
+  }
+
+  function readConvertResult(text) {
+    var raw = String(text || "").trim()
+    if (raw === "") return null
+    try {
+      var parsed = JSON.parse(raw)
+      if (!parsed || !Array.isArray(parsed.records)) return null
+      for (var i = 0; i < parsed.records.length; i++) {
+        var record = parsed.records[i]
+        if (!record || typeof record.file !== "string" || record.file === "") return null
+        if (typeof record.info !== "string") return null
+      }
+      return parsed.records
+    } catch (error) {
+      return null
+    }
+  }
+
+  function lastError(text) {
+    var lines = String(text || "").split("\n")
+    for (var i = lines.length - 1; i >= 0; i--) {
+      var line = lines[i].trim()
+      if (line.indexOf("ERROR:") === 0) return line.replace(/^ERROR:\s*/, "")
+    }
+    for (var j = lines.length - 1; j >= 0; j--) {
+      var candidate = lines[j].trim()
+      if (candidate === "" || candidate.indexOf("Type yt-dlp") === 0 || candidate.indexOf("Usage:") === 0) continue
+      var lower = candidate.toLowerCase()
+      if (lower.indexOf("error:") >= 0) return candidate.replace(/^.*?error:\s*/i, "")
+    }
+    for (var k = lines.length - 1; k >= 0; k--)
+      if (lines[k].trim() !== "") return lines[k].trim()
+    return ""
+  }
+
+  function cleanupPrivate(job) {
+    if (!job || !job.privateDir) return
+    var dir = String(job.privateDir)
+    job.privateDir = ""
+    if (dir.indexOf("ytdlp-private.") >= 0)
+      Quickshell.execDetached(["rm", "-rf", "--", dir])
+  }
+
+  function startStat(job) {
+    if (!job || !job.filepath) return
+    statJobId = job.id
+    statProc.command = ["stat", "-c", "%s", "--", job.filepath]
+    statProc.running = true
+  }
+
+  function finishJob(job, status, message) {
+    if (!job) {
+      activeJobId = -1
+      pump()
+      return
+    }
+
+    job.status = status
+    job.error = message || ""
+    job.speed = 0
+    job.eta = -1
+
+    if (status === "done") {
+      job.progress = 100
+      if (job.filepath) startStat(job)
+      else if (!(job.total > 0)) job.total = job.downloaded
+    } else if (status === "cancelled") {
+      job.progress = 0
+    }
+
+    cleanupPrivate(job)
+    activeJobId = -1
+    cancelRequested = false
+    notifyNow()
+    if (status === "done" || status === "error") finished(job)
+    pump()
+  }
+
+  function handleExit(exitCode) {
+    var job = currentJob
+    if (!job) {
+      activeJobId = -1
+      pump()
+      return
+    }
+
+    var cancelled = cancelRequested || job.status === "cancelling"
+    cancelRequested = false
+    job.speed = 0
+    job.eta = -1
+
+    if (cancelled) {
+      finishJob(job, "cancelled", "")
+      return
+    }
+
+    if (exitCode !== 0) {
+      lastStderr = String(stderrText || "")
+      finishJob(job, "error", lastError(stderrText) || ("yt-dlp exited with code " + exitCode))
+      return
+    }
+
+    if (job.embedMetadata) {
+      if (!job.privateDir) {
+        finishJob(job, "error", "The private metadata directory is missing")
+        return
+      }
+      if (job._recordError) {
+        finishJob(job, "error", "Metadata records were invalid")
+        return
+      }
+      if (Number(job.fileCount || 0) !== (job.manifest ? job.manifest.length : 0)) {
+        finishJob(job, "error", "Metadata records were incomplete")
+        return
+      }
+      if (!job.manifest || job.manifest.length === 0) {
+        finishJob(job, "error", "No metadata records were produced")
+        return
+      }
+    }
+
+    if (Formats.needsConversion(job.format)) {
+      startConversion(job)
+      return
+    }
+
+    if (job.embedMetadata) {
+      startMetadata(job)
+      return
+    }
+
+    finishJob(job, "done", "")
+  }
+
+  function cancel(id) {
+    var index = indexOf(id)
+    if (index < 0) return
+    var job = jobs[index]
+    if (job.status === "queued") {
+      job.status = "cancelled"
+      cleanupPrivate(job)
+      notifyNow()
+      return
+    }
+    if (job.id !== activeJobId) return
+    cancelRequested = true
+    job.status = "cancelling"
+    notifyNow()
+    if (privateDirProc.running) privateDirProc.running = false
+    else if (proc.running) proc.running = false
+    else if (convertProc.running) convertProc.running = false
+    else if (metadataProc.running) metadataProc.running = false
+    else finishJob(job, "cancelled", "")
+  }
+
+  function retry(id) {
+    var job = jobById(id)
+    if (!job) return
+    if (job.status !== "error" && job.status !== "cancelled") return
+    cleanupPrivate(job)
+    job.status = "queued"
+    job.progress = 0
+    job.downloaded = 0
+    job.total = 0
+    job.speed = 0
+    job.eta = -1
+    job.error = ""
+    job.filepath = ""
+    job.privateDir = ""
+    job.manifest = []
+    job.files = []
+    job.fileCount = 0
+    job._recordError = false
+    job._pendingFile = ""
+    job._pendingInfo = ""
+    notifyNow()
+    pump()
+  }
+
+  function clearFinished() {
+    var kept = []
+    for (var i = 0; i < jobs.length; i++) {
+      var status = jobs[i].status
+      if (status === "done" || status === "error" || status === "cancelled") {
+        cleanupPrivate(jobs[i])
+        continue
+      }
+      kept.push(jobs[i])
+    }
+    jobs = kept
+    notifyNow()
+  }
+
+  // Create an unpredictable, mode-0700 tmpfs directory for metadata. mktemp
+  // guarantees the directory did not already exist.
+  Process {
+    id: privateDirProc
+    command: []
+    stdout: StdioCollector {
+      id: privateDirOut
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.currentJob
+      if (!job) {
+        engine.pump()
+        return
+      }
+      // Capture the path even if we are cancelling or mktemp failed after
+      // creating it, so finishJob can remove the tmpfs directory.
+      var dir = String(privateDirOut.text || "").trim()
+      if (dir !== "" && dir.indexOf("ytdlp-private.") >= 0)
+        job.privateDir = dir
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode !== 0) {
+        engine.finishJob(job, "error", "Could not create a private metadata directory")
+        return
+      }
+      if (dir === "") {
+        engine.finishJob(job, "error", "Could not create a private metadata directory")
+        return
+      }
+      job.privateDir = dir
+      engine.notifyNow()
+      engine.startProc(job)
+    }
+  }
+
+  // The helper reads the private info JSON, writes tags, and removes every
+  // temporary metadata file. Its argv contains paths only, never the title.
+  Process {
+    id: metadataProc
+    property var payload: ({})
+    command: ["python3", metadataHelper]
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(metadataProc.payload) + "\n")
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector {
+      id: metadataErr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.jobById(engine.metadataJobId)
+      engine.metadataJobId = -1
+      if (!job) {
+        engine.pump()
+        return
+      }
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode === 0) engine.finishJob(job, "done", "")
+      else engine.finishJob(job, "error", "Metadata could not be written privately")
+    }
+  }
+
+  // Private ffmpeg conversion for codecs yt-dlp cannot produce (AC-3, E-AC-3,
+  // WavPack, AV1 and VP9). The helper renames each result into place, removes
+  // the intermediate, and returns the final file paths so the metadata helper
+  // sees the converted files.
+  Process {
+    id: convertProc
+    property var payload: ({})
+    command: ["python3", convertHelper]
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(convertProc.payload) + "\n")
+    stdout: StdioCollector {
+      id: convertOut
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: convertErr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.jobById(engine.convertJobId)
+      engine.convertJobId = -1
+      if (!job) {
+        engine.pump()
+        return
+      }
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode !== 0) {
+        engine.finishJob(job, "error", "Could not convert to " + Formats.shortLabel(job.format))
+        return
+      }
+      var updated = engine.readConvertResult(convertOut.text)
+      if (!updated) {
+        engine.finishJob(job, "error", "The converted file manifest was invalid")
+        return
+      }
+      job.manifest = updated
+      job.fileCount = updated.length
+      if (updated.length > 0) job.filepath = updated[updated.length - 1].file
+      if (job.embedMetadata) engine.startMetadata(job)
+      else engine.finishJob(job, "done", "")
+    }
+  }
+
+  // The download size is not the final file size after audio conversion, so
+  // replace it with the on-disk size once the file has moved into place.
+  Process {
+    id: statProc
+    command: []
+    stdout: StdioCollector {
+      id: statCollector
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      if (exitCode === 0 && engine.statJobId >= 0) {
+        var job = engine.jobById(engine.statJobId)
+        var size = parseFloat(String(statCollector.text || "").trim())
+        if (job && isFinite(size) && size > 0) {
+          job.total = size
+          engine.notifyNow()
+        }
+      }
+      engine.statJobId = -1
+    }
+  }
+
+  Process {
+    id: proc
+    command: []
+
+    stdout: SplitParser {
+      onRead: function(line) { engine.handleLine(String(line)) }
+    }
+
+    stderr: StdioCollector {
+      id: stderrCollector
+      waitForEnd: true
+      onStreamFinished: engine.stderrText = text
+    }
+
+    onExited: function(exitCode, exitStatus) {
+      if (engine.stderrText === "" && stderrCollector.text !== "")
+        engine.stderrText = stderrCollector.text
+      engine.handleExit(exitCode)
+    }
+  }
+}

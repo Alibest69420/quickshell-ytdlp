@@ -1,0 +1,98 @@
+# yt-dlp downloads for Quickshell
+
+A portable downloader widget for [Quickshell](https://quickshell.org/). Paste a
+link and download audio or video with `yt-dlp` without leaving your bar.
+
+This is a dependency-free port of the Omarchy bar widget: it uses only
+upstream Quickshell (`Quickshell`, `Quickshell.Io`) and QtQuick, so it runs in
+any Quickshell config — not just Omarchy.
+
+- Audio: **Opus** (default), MP3, FLAC, ALAC, WavPack, M4A (AAC), WAV,
+  AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus, experimental)
+- Video: MP4, MKV, WebM, AV1 and VP9
+- Best-available quality by default; per-download bitrate and resolution caps
+- A one-at-a-time queue that keeps running when the popup closes, with live
+  bar progress and cancel / retry / open-folder actions
+- Clipboard prefill, completion notifications, metadata and cover art
+- Playlist downloads, browser-cookie support, a configurable filename template
+- **Spotify link bypass**: paste a Spotify track/album/playlist link and it
+  resolves to YouTube search matches and downloads them
+
+## Requirements
+
+- Quickshell (any config with `Quickshell` + `Quickshell.Io`)
+- `yt-dlp` and `ffmpeg`
+- `python3` (for the private metadata/convert/Spotify helpers)
+- `python-mutagen` (optional — Opus/FLAC cover art and Opus tags)
+- `zenity` (optional folder picker), `wl-paste` (optional clipboard prefill),
+  `xdg-open` and `notify-send` (optional notifications)
+
+## Install
+
+Copy this folder into a Quickshell config directory:
+
+```bash
+mkdir -p ~/.config/quickshell
+cp -r /path/to/ytdlp-quickshell ~/.config/quickshell/ytdlp
+```
+
+Then run it (or add it to your launcher):
+
+```bash
+quickshell -p ~/.config/quickshell/ytdlp
+```
+
+A small pill appears in the top-right of your screen. Click it to open the
+downloader.
+
+Note: this is a standalone Quickshell config; it does not use `omarchy plugin
+add` or the Omarchy plugin system.
+
+## Use
+
+- **Click** the pill to open/close the downloader.
+- Paste a video, track or Spotify link, choose format, quality and folder,
+  press **Enter** or **Download**. Multiple links can be pasted separated by
+  spaces or commas.
+- The popup can be closed while a download runs; progress stays in the pill.
+- Click the gear for defaults, folders, cookies and output options (persisted
+  to `~/.config/quickshell/ytdlp/settings.json`).
+
+## Formats
+
+The engine (in `DownloadEngine.qml`) is shared with the Omarchy plugin:
+
+- **Opus/MP3/FLAC/ALAC/WavPack/M4A/WAV** are extracted by yt-dlp.
+- **AC-3, E-AC-3, WavPack, AV1 and VP9** are converted by FFmpeg in a private
+  step (`bin/convert-media.py`), then tagged by `bin/embed-metadata.py`. Raw
+  AC-3/E-AC-3 carry no tags or cover art; WavPack keeps tags but no cover.
+- **Spotify** links resolve via `bin/spotify-resolve.py` to `ytsearch1:`
+  YouTube matches — one per track (album/playlist lists are capped at 50 by
+  Spotify's embed).
+
+## Files
+
+```
+shell.qml           Entry point: bar pill + popup + engine + checks
+DownloadEngine.qml  Sequential yt-dlp queue, progress parsing, ffmpeg conversion
+Formats.js          Format/quality catalogue and display helpers
+Theme.qml           Plain colors/metrics (no Omarchy qs.Commons)
+Card.qml            Download popup
+Settings.qml        Settings page
+GroupedDropdown.qml Format picker with "Video" / "Audio" sections
+JobRow.qml          One queue row
+ActionButton.qml    Small glyph icon button
+Toggle.qml          Labeled switch row
+bin/*.py            Private metadata/convert/Spotify helpers
+tests/              Regression tests (run: python3 -m unittest discover -s tests)
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
