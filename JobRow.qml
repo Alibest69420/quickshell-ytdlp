@@ -10,6 +10,7 @@ Item {
   property var job: ({})
   property var panel: null
   property var theme: null
+  property bool conflictsExpanded: true
 
   readonly property color fg: theme ? theme.fg : "#e8e8ee"
   readonly property color dim: theme ? theme.dim : "#8f8f9a"
@@ -21,12 +22,29 @@ Item {
   readonly property bool showBar: active || job.status === "done"
   readonly property real ratio: Math.max(0, Math.min(1, (Number(job.progress) || 0) / 100))
 
-  implicitHeight: 56
+  // The conflicting destination files, listed by file name under the row
+  // while the job waits for the user's decision.
+  readonly property var conflictFiles: {
+    var list = (job && job.conflicts) || []
+    var names = []
+    for (var i = 0; i < list.length; i++) names.push(String(list[i]).split("/").pop())
+    return names
+  }
+  readonly property bool showConflictList: job.status === "confirming"
+    && conflictsExpanded && conflictFiles.length > 0
+
+  implicitHeight: 56 + (showConflictList ? conflictList.implicitHeight + 4 : 0)
 
   Row {
-    anchors.fill: parent
-    anchors.leftMargin: 8
-    anchors.rightMargin: 8
+    id: mainRow
+    anchors {
+      top: parent.top
+      left: parent.left
+      right: parent.right
+      leftMargin: 8
+      rightMargin: 8
+    }
+    height: 56
     spacing: 8
 
     Text {
@@ -81,6 +99,13 @@ Item {
       spacing: 2
 
       ActionButton {
+        visible: root.job.status === "confirming" && root.conflictFiles.length > 0
+        glyph: root.conflictsExpanded ? "\uF0D7" : "\uF0DA"
+        tip: root.conflictsExpanded ? "Hide conflicting files" : "Show conflicting files"
+        theme: root.theme
+        onClicked: root.conflictsExpanded = !root.conflictsExpanded
+      }
+      ActionButton {
         visible: root.job.status === "confirming"
         glyph: "󰄬"
         tip: "Continue (replace the existing files)"
@@ -118,6 +143,34 @@ Item {
         hover: root.urgent
         theme: root.theme
         onClicked: if (root.panel) root.panel.engine.cancel(root.job.id)
+      }
+    }
+  }
+
+  // Dropdown list of the conflicting files: expanded by default while the
+  // job waits, collapsible with the caret button in the row above.
+  Column {
+    id: conflictList
+    visible: root.showConflictList
+    anchors {
+      top: mainRow.bottom
+      topMargin: 2
+      left: parent.left
+      leftMargin: 36
+      right: parent.right
+      rightMargin: 8
+    }
+    spacing: 2
+
+    Repeater {
+      model: root.showConflictList ? root.conflictFiles : []
+      delegate: Text {
+        width: conflictList.width
+        text: String(modelData)
+        color: root.urgent
+        font.pixelSize: theme ? theme.captionFont : 11
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
       }
     }
   }
