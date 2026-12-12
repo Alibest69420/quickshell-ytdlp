@@ -58,9 +58,10 @@ add` or the Omarchy plugin system.
 - Click the gear for defaults, folders, cookies and output options (persisted
   to `~/.config/quickshell/ytdlp/settings.json`).
 - If a converted file would replace a file that already exists in the output
-  folder, the download pauses and the popup opens with **Continue** (replace
-  the existing files) and **Stop** (keep them) buttons. Nothing is replaced
-  until you choose.
+  folder, the download pauses with a "This file already exists in the same
+  directory" notice and the popup opens with **Continue** (replace the
+  existing files) and **Stop** (keep them) buttons. Nothing is replaced until
+  you choose; stopping keeps the reason visible on the job row.
 
 ## Formats
 
