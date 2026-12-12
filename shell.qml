@@ -94,6 +94,7 @@ ShellRoot {
   }
 
   function barText() {
+    if (downloadEngine.needsConfirmation) return "󰀦"
     if (downloadEngine.currentJob) {
       var percent = Math.round(downloadEngine.progress)
       return percent > 0 ? "󰇚 " + percent + "%" : "󰇚"
@@ -106,6 +107,7 @@ ShellRoot {
     if (!job) return "󰇚"
     if (job.status === "done") return "󰄬"
     if (job.status === "error") return "󰅚"
+    if (job.status === "confirming") return "󰀦"
     if (job.status === "cancelled") return "󰅖"
     if (job.status === "processing") return "󰔄"
     return "󰇚"
@@ -123,6 +125,8 @@ ShellRoot {
       return line + " · " + format
     }
     if (job.status === "processing") return "Finishing · " + format
+    if (job.status === "confirming")
+      return downloadEngine.conflictLabel(job) + " · Continue or Stop"
     if (job.status === "done") {
       var size = Formats.bytes(job.total)
       return "Done" + (size !== "" ? " · " + size : "") + " · " + format
@@ -136,6 +140,7 @@ ShellRoot {
   function statusColor(job) {
     if (!job) return palette.dim
     if (job.status === "error") return palette.urgent
+    if (job.status === "confirming") return palette.urgent
     if (job.status === "done") return palette.accent
     return palette.dim
   }
@@ -252,6 +257,11 @@ ShellRoot {
         : ["notify-send", "-a", "yt-dlp", "-u", "critical", "Download failed", "Open the panel for details."]
       Quickshell.execDetached(args)
     }
+    // A download paused on an existing destination file needs a decision, so
+    // surface the popup where the Continue/Stop buttons live.
+    function onAttention() {
+      if (!popup.visible) root.showPopup()
+    }
   }
 
   // ---- bar pill -------------------------------------------------------------
@@ -273,7 +283,8 @@ ShellRoot {
       Text {
         anchors.centerIn: parent
         text: root.barText()
-        color: downloadEngine.busy ? palette.accent : palette.fg
+        color: downloadEngine.needsConfirmation ? palette.urgent
+          : downloadEngine.busy ? palette.accent : palette.fg
         font.pixelSize: palette.iconFont
       }
 

@@ -57,6 +57,10 @@ add` or the Omarchy plugin system.
 - The popup can be closed while a download runs; progress stays in the pill.
 - Click the gear for defaults, folders, cookies and output options (persisted
   to `~/.config/quickshell/ytdlp/settings.json`).
+- If a converted file would replace a file that already exists in the output
+  folder, the download pauses and the popup opens with **Continue** (replace
+  the existing files) and **Stop** (keep them) buttons. Nothing is replaced
+  until you choose.
 
 ## Formats
 
@@ -68,7 +72,8 @@ The engine (in `DownloadEngine.qml`) is shared with the Omarchy plugin:
   AC-3/E-AC-3 carry no tags or cover art; WavPack keeps tags but no cover.
 - **Spotify** links resolve via `bin/spotify-resolve.py` to `ytsearch1:`
   YouTube matches — one per track (album/playlist lists are capped at 50 by
-  Spotify's embed).
+  Spotify's embed, and the resolver enforces that cap itself; responses are
+  read with a hard 4 MiB byte limit).
 
 ## Files
 

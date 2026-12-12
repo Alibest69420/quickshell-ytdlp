@@ -81,6 +81,21 @@ Item {
       spacing: 2
 
       ActionButton {
+        visible: root.job.status === "confirming"
+        glyph: "󰄬"
+        tip: "Continue (replace the existing files)"
+        theme: root.theme
+        onClicked: if (root.panel) root.panel.engine.resolveConflict(root.job.id, true)
+      }
+      ActionButton {
+        visible: root.job.status === "confirming"
+        glyph: "󰅖"
+        tip: "Stop (keep the existing files)"
+        hover: root.urgent
+        theme: root.theme
+        onClicked: if (root.panel) root.panel.engine.resolveConflict(root.job.id, false)
+      }
+      ActionButton {
         visible: root.job.status === "done"
         glyph: "󰉋"
         tip: "Open folder"
